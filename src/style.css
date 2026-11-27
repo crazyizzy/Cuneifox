@@ -75,7 +75,15 @@ body {
   position: fixed;
   inset: 0;
   pointer-events: none;
+  user-select: none;
+  contain: strict;
   z-index: 9000;
+}
+
+/* Explicit per-layer passthrough: WebKit can lose hit-testing on a
+   full-screen blended/animated layer, which offsets hover targets. */
+#crt-scanlines, #crt-glow, #crt-vignette {
+  pointer-events: none !important;
 }
 
 #crt-scanlines {
@@ -559,20 +567,12 @@ body[data-theme="ruby"] {
 
 .theme-dot.ruby { background: linear-gradient(135deg, #ff2244, #ff6b2c); }
 
-/* ============ Blackhole theme ============ */
-body[data-theme="blackhole"] {
-  --bg: #000000;
-  --bg-panel: #060504;
-  --bg-elev: #100c07;
-  --fg: #e8dcc0;
-  --fg-dim: #8a7a55;
-  --fg-bright: #fff7e0;
-  --accent: #d4a017;
-  --accent-2: #f0e6c8;
-  --line: #2a2416;
-  --glow: rgba(212, 160, 23, 0.5);
-  --glow-strong: rgba(255, 240, 200, 0.85);
-}
+/* Keep interactive chrome ABOVE the full-screen CRT overlays (z-index 9000)
+   so hover/click always targets the true element, not the blend layer. */
+#titlebar { position: relative; z-index: 9100; }
+#actionbar { position: relative; z-index: 9080; }
+#statusbar { position: relative; z-index: 9080; }
+#tabbar { position: relative; z-index: 9070; }
 
 /* ============ Blackhole theme ============ */
 body[data-theme="blackhole"] {
