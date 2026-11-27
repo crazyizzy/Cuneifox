@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>cuneifox</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body data-theme="amber">
+
+  <div id="crt-scanlines" class="crt-overlay"></div>
+  <div id="crt-glow" class="crt-overlay"></div>
+  <div id="crt-vignette" class="crt-overlay"></div>
+
+  <div id="boot-screen">
+    <pre id="boot-log"></pre>
+    <div id="boot-cursor">_</div>
+  </div>
+
+  <header id="titlebar">
+    <!-- Left: brand + breadcrumb. The ONLY drag region. -->
+    <div class="title-left" data-tauri-drag-region>
+      <span class="logo" data-tauri-drag-region>
+        <svg class="fox-mark" viewBox="0 0 36 32" aria-hidden="true">
+          <path d="M3 13 L7 2 L13 10 L32 15 L29 20 L20 21 L14 29 L10 26 Z"
+                fill="currentColor" fill-opacity="0.12"
+                stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+          <circle cx="16.5" cy="15" r="1.4" fill="currentColor"/>
+        </svg>
+        <span class="logo-text" data-tauri-drag-region>cuneifox</span>
+      </span>
+      <span class="breadcrumb" id="breadcrumb" data-tauri-drag-region>vault / —</span>
+    </div>
+
+    <!-- Middle: pure drag spacer, no controls ever -->
+    <div class="drag-spacer" data-tauri-drag-region></div>
+
+    <!-- Right: minimal controls, shrink-proof -->
+    <div class="title-right">
+      <button class="tb-btn" id="btn-palette" title="Command palette (Ctrl+K)">[ &gt;_ ]</button>
+      <button class="tb-btn" id="btn-settings" title="Settings">[ ≡ ]</button>
+      <div class="win-group">
+        <button class="tb-btn win" id="btn-min" title="Minimize">&minus;</button>
+        <button class="tb-btn win" id="btn-max" title="Maximize">&#9633;</button>
+        <button class="tb-btn win close" id="btn-close" title="Close">&times;</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Status line strip: secondary actions live here, not in the titlebar -->
+  <div id="actionbar">
+    <button class="ab-btn" id="btn-home" title="Home (Ctrl+Home)">home</button>
+    <button class="ab-btn" id="btn-daily" title="Daily note (Ctrl+D)">today</button>
+    <button class="ab-btn" id="btn-graph" title="Graph view">graph</button>
+    <button class="ab-btn" id="btn-focus" title="Focus mode (Ctrl+.)">focus</button>
+    <button class="ab-btn" id="btn-rabbit" title="Rabbit hole">rabbit</button>
+    <button class="ab-btn" id="btn-help" title="Field manual (F1)">manual</button>
+    <span class="ab-spacer"></span>
+    <span class="ab-status" id="status-line">:: SYSTEM READY ::</span>
+  </div>
+
+  <div id="tabbar"></div>
+
+  <main id="layout">
+    <aside id="sidebar">
+      <div class="side-head">
+        <span class="side-title">&gt; VAULT.FS</span>
+        <div class="side-actions">
+          <button class="mini-btn" id="btn-new" title="New note">[+]</button>
+          <button class="mini-btn" id="btn-del" title="Delete current note">[x]</button>
+        </div>
+      </div>
+      <ul id="file-list"></ul>
+
+      <div class="side-head"><span class="side-title">&gt; TAGS</span></div>
+      <ul id="tag-list"><li class="empty">no tags</li></ul>
+
+      <div class="side-head"><span class="side-title">&gt; BACKLINKS</span></div>
+      <ul id="backlinks"><li class="empty">no inbound links</li></ul>
+
+      <div class="side-head"><span class="side-title">&gt; OUTGOING</span></div>
+      <ul id="outgoing"><li class="empty">no outgoing links</li></ul>
+    </aside>
+
+    <section id="workspace">
+      <div id="editor-pane" class="pane">
+        <div class="pane-label">RAW.MD <span id="current-note" class="note-tag">untitled</span></div>
+        <div class="editor-wrap">
+          <textarea id="editor" spellcheck="false" placeholder="# begin transmission...  (/ for blocks)"></textarea>
+          <div id="slash-menu" class="hidden"></div>
+        </div>
+      </div>
+      <div id="divider"></div>
+      <div id="preview-pane" class="pane">
+        <div class="pane-label">RENDERED.OUT</div>
+        <div id="preview" class="markdown-body"></div>
+      </div>
+    </section>
+
+    <canvas id="graph-canvas" class="hidden"></canvas>
+    <div id="graph-tools" class="hidden">
+      <button class="tb-btn" id="btn-orbit" title="Toggle solar-system motion (O)">[ ORBIT ]</button>
+      <button class="tb-btn" id="btn-orbit-speed" title="Orbit speed">[ 1× ]</button>
+      <button class="tb-btn" id="btn-reset-view" title="Reset pan &amp; zoom">[ RESET ]</button>
+      <button class="tb-btn" id="btn-graph-close" title="Close graph (Esc)">[ CLOSE ]</button>
+    </div>
+  </main>
+
+  <footer id="statusbar">
+    <div class="sb-left">
+      <span class="sb-item" id="sb-words">0 words</span>
+      <span class="sb-sep">|</span>
+      <span class="sb-item" id="sb-read">~0 min read</span>
+      <span class="sb-sep">|</span>
+      <span class="sb-item" id="sb-save">
+        <span class="save-pulse" id="save-pulse"></span>
+        <span id="sb-save-text">idle</span>
+      </span>
+    </div>
+    <div class="sb-right">
+      <span class="sb-item" id="vig-ctl" title="Vignette — click the bar to set">
+        <span>VIG</span>
+        <div class="vig-bar" id="vig-bar"><div class="vig-fill" id="vig-fill"></div></div>
+        <span id="vig-val">85%</span>
+      </span>
+      <span class="sb-sep">|</span>
+      <span class="sb-item" id="sb-git" title="Git sync (Ctrl+Shift+G)">
+        <span class="git-dot" id="git-dot"></span>
+        <span id="sb-git-text">git: --</span>
+      </span>
+      <span class="sb-sep">|</span>
+      <span class="sb-item" id="sb-theme">theme: amber</span>
+    </div>
+  </footer>
+
+  <!-- Settings popover -->
+  <div id="settings-overlay" class="hidden">
+    <div id="settings-panel">
+      <div class="settings-head">
+        <span>cuneifox :: SETTINGS</span>
+        <button class="tb-btn" id="settings-close">[ close ]</button>
+      </div>
+      <div class="settings-body">
+        <div class="settings-group">
+          <h4>APPEARANCE</h4>
+          <div class="settings-row">
+            <span>Theme</span>
+            <div class="theme-switch" id="theme-switch">
+              <button data-t="amber" class="theme-dot amber" title="Amber"></button>
+              <button data-t="matrix" class="theme-dot matrix" title="Matrix"></button>
+              <button data-t="synth" class="theme-dot synth" title="Synthwave"></button>
+              <button data-t="ruby" class="theme-dot ruby" title="Ruby"></button>
+              <button data-t="blackhole" class="theme-dot blackhole" title="Blackhole"></button>
+            </div>
+          </div>
+          <div class="settings-row">
+            <span>Vignette</span>
+            <div class="row-ctl">
+              <input type="range" id="set-vig-slider" min="0" max="100" step="5" value="85" />
+              <span id="set-vig-val">85%</span>
+            </div>
+          </div>
+          <div class="settings-row"><span>CRT scanlines</span><button class="toggle-btn" id="set-scan">on</button></div>
+          <div class="settings-row"><span>Keyclick sounds</span><button class="toggle-btn" id="set-sound">on</button></div>
+        </div>
+        <div class="settings-group">
+          <h4>EDITOR</h4>
+          <div class="settings-row"><span>Typewriter scroll</span><button class="toggle-btn" id="set-typewriter">off</button></div>
+          <div class="settings-row"><span>Focus mode</span><button class="toggle-btn" id="set-focus">off</button></div>
+        </div>
+        <div class="settings-group">
+          <h4>SYNC</h4>
+          <div class="settings-row"><span>Git</span><button class="toggle-btn" id="set-git">sync now</button></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="palette-overlay" class="hidden">
+    <div id="palette">
+      <input id="palette-input" placeholder="&gt; commands · Enter = content search" autocomplete="off" />
+      <ul id="palette-results"></ul>
+    </div>
+  </div>
+
+  <div id="help-overlay" class="hidden">
+    <div id="help-panel">
+      <div class="help-head">
+        <span>cuneifox :: FIELD MANUAL</span>
+        <button class="tb-btn" id="help-close">[ close ]</button>
+      </div>
+      <div class="help-grid">
+        <div class="help-section">
+          <h4>NAVIGATION</h4>
+          <div class="help-row"><kbd>Ctrl</kbd><kbd>K</kbd><span>Palette — &gt; for commands, Enter greps contents</span></div>
+          <div class="help-row"><kbd>Ctrl</kbd><kbd>Home</kbd><span>Home</span></div>
+          <div class="help-row"><kbd>Ctrl</kbd><kbd>D</kbd><span>Daily note</span></div>
+          <div class="help-row"><kbd>dbl-click</kbd><span>Rename in sidebar</span></div>
+        </div>
+        <div class="help-section">
+          <h4>EDITING</h4>
+          <div class="help-row"><kbd>Ctrl</kbd><kbd>S</kbd><span>Save (autosaves in 2s)</span></div>
+          <div class="help-row"><kbd>/</kbd><span>Slash menu</span></div>
+          <div class="help-row"><kbd>Ctrl</kbd><kbd>.</kbd><span>Focus mode</span></div>
+          <div class="help-row"><kbd>Ctrl</kbd><kbd>T</kbd><span>Typewriter</span></div>
+        </div>
+        <div class="help-section">
+          <h4>VIEW</h4>
+          <div class="help-row"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>1-4</kbd><span>Theme</span></div>
+          <div class="help-row"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>T</kbd><span>Cycle themes</span></div>
+          <div class="help-row"><kbd>F1</kbd><kbd>?</kbd><span>Manual</span></div>
+        </div>
+        <div class="help-section">
+          <h4>GRAPH</h4>
+          <div class="help-row"><kbd>drag node</kbd><span>Move</span></div>
+          <div class="help-row"><kbd>drag space</kbd><span>Pan</span></div>
+          <div class="help-row"><kbd>wheel</kbd><span>Zoom</span></div>
+          <div class="help-row"><kbd>O</kbd><span>Toggle orbit</span></div>
+        </div>
+      </div>
+      <div class="help-foot">press <kbd>F1</kbd> or <kbd>?</kbd> to toggle</div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
