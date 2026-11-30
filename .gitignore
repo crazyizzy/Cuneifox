@@ -1,0 +1,12 @@
+# dependencies
+node_modules/
+
+# rust build artifacts
+src-tauri/target/
+target/
+
+# build output
+dist/
+
+# os junk
+.DS_Store

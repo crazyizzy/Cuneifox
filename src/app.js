@@ -116,6 +116,25 @@ function applyVignette(v) {
   try { localStorage.setItem('rv-vig', String(state.vignette)); } catch (_) {}
 }
 
+/* ================= Burn-in decay (graph only) =================
+   Phosphor-burn-in metaphor: notes not opened in a long time dim in the graph.
+   Exponential decay, DESIGN CHOICE half-life — see note below. Not a cited constant.
+   The literature disagrees on the exact forgetting function (plain exponential vs
+   exponential-power vs power-law), so this is a tuning knob, not a scientific fact.
+   Bump the planet's glow back up by opening the note (recall = reinforcement).
+*/
+const BURN_HALF_LIFE_DAYS = 30;
+const BURN_FLOOR = 0.12; // never fully invisible — old notes stay findable
+
+/// 1.0 = freshly opened, BURN_FLOOR = long forgotten. Exponential, 30-day half-life.
+function burnInFactor(name) {
+  const f = state.frecency[name];
+  if (!f || !f.last) return BURN_FLOOR;
+  const days = (Date.now() - f.last) / 86400000;
+  const raw = Math.pow(0.5, days / BURN_HALF_LIFE_DAYS);
+  return BURN_FLOOR + (1 - BURN_FLOOR) * raw;
+}
+
 /* ================= Frecency ================= */
 function loadFrecency() {
   try { state.frecency = JSON.parse(localStorage.getItem('rv-frecency') || '{}'); } catch (_) { state.frecency = {}; }
@@ -358,6 +377,7 @@ async function openNote(name) {
     bumpFrecency(name); ensureTab(name);
     renderPreview(); renderFileList(); await refreshLinks(name); updateStatusBar();
     setStatus('LOADED ' + name.toUpperCase());
+    Cognitive.onNoteOpened(name);
   } catch (e) { setStatus('ERR: ' + e); }
 }
 
@@ -693,6 +713,7 @@ const COMMANDS = [
   { id: 'focus', label: 'Toggle focus mode', run: toggleFocus },
   { id: 'typewriter', label: 'Toggle typewriter scroll', run: toggleTypewriter },
   { id: 'sync', label: 'Git sync now', run: gitAction },
+  { id: 'constellation', label: '3D constellation view', run: () => Constellation.open() },
   { id: 'settings', label: 'Open settings', run: () => toggleSettings(true) },
   { id: 'help', label: 'Field manual', run: () => toggleHelp(true) },
 ];
@@ -762,8 +783,33 @@ function updatePalette(query) {
     if (it.kind === 'cmd') {
       li.textContent = '\u25b8 ' + it.label;
       li.addEventListener('click', () => { closePalette(); runCommand(it.id); });
+    } else if (it.kind === 'content') {
+      const head = document.createElement('div');
+      head.textContent = '\u2315 ' + it.name;
+      li.appendChild(head);
+      if (it.snippet) {
+        const sn = document.createElement('div');
+        sn.className = 'palette-snippet';
+        // snippet uses U+0002/U+0003 to wrap matches -> build spans, never innerHTML
+        const parts = it.snippet.split(/([\u0002\u0003])/);
+        let on = false;
+        for (const seg of parts) {
+          if (seg === '\u0002') { on = true; continue; }
+          if (seg === '\u0003') { on = false; continue; }
+          if (!seg) continue;
+          if (on) {
+            const m = document.createElement('mark');
+            m.textContent = seg;
+            sn.appendChild(m);
+          } else {
+            sn.appendChild(document.createTextNode(seg));
+          }
+        }
+        li.appendChild(sn);
+      }
+      li.addEventListener('click', () => { openNote(it.name); closePalette(); });
     } else {
-      li.textContent = (it.kind === 'content' ? '\u2315 ' : '') + it.name;
+      li.textContent = it.name;
       li.addEventListener('click', () => { openNote(it.name); closePalette(); });
     }
     els.paletteResults.appendChild(li);
@@ -776,8 +822,8 @@ async function paletteContentSearch() {
   const q = els.paletteInput.value.trim();
   if (!q || q.startsWith('>')) return;
   try {
-    const results = await invoke('search_notes', { query: q });
-    state.contentSearchResults = results.map((r) => ({ name: r.name }));
+    const results = await invoke('ranked_search', { query: q, limit: 20 });
+    state.contentSearchResults = results.map((r) => ({ name: r.name, snippet: r.snippet }));
     paletteSel = 0; updatePalette(q); blip();
   } catch (e) { setStatus('SEARCH ERR: ' + e); }
 }
@@ -812,9 +858,44 @@ const graph = {
 function resizeCanvas() {
   const dpr = window.devicePixelRatio || 1;
   const rect = els.graph.getBoundingClientRect();
-  els.graph.width = rect.width * dpr;
-  els.graph.height = rect.height * dpr;
+  els.graph.width = Math.max(1, Math.round(rect.width * dpr));
+  els.graph.height = Math.max(1, Math.round(rect.height * dpr));
   els.graph.getContext('2d').setTransform(dpr, 0, 0, dpr, 0, 0);
+  graph._vw = rect.width;
+  graph._vh = rect.height;
+  graph._dpr = dpr;
+}
+
+/// Proportionally rescale all node positions + orbit radii to a new viewport
+/// so that what is drawn always matches what hitTestNode() tests against.
+function refitGraphToViewport(oldW, oldH, newW, newH) {
+  if (!oldW || !oldH || !newW || !newH) return;
+  if (oldW === newW && oldH === newH) return;
+  const sx = newW / oldW;
+  const sy = newH / oldH;
+  const s = Math.min(sx, sy);
+  for (const n of graph.nodes) {
+    n.x = n.x * sx;
+    n.y = n.y * sy;
+    n.trail = [];
+    if (n.orbit) {
+      n.orbit.radius = Math.max(24, n.orbit.radius * s);
+    }
+  }
+  graph.offsetX *= sx;
+  graph.offsetY *= sy;
+  graph.center = { x: newW / 2, y: newH / 2 };
+}
+
+function handleResize() {
+  const rect = els.graph.getBoundingClientRect();
+  const oldW = graph._vw || rect.width;
+  const oldH = graph._vh || rect.height;
+  resizeCanvas();
+  if (state.graphOpen) {
+    makeStars();
+    refitGraphToViewport(oldW, oldH, rect.width, rect.height);
+  }
 }
 
 function themeColors() {
@@ -848,11 +929,13 @@ async function openGraph() {
   els.graphTools.classList.remove('hidden');
   resizeCanvas(); makeStars();
   await loadGraphData();
+  await Cognitive.loadPins(graph.nodes);
   layoutGraph();
   const rect = els.graph.getBoundingClientRect();
   graph.center = { x: rect.width / 2, y: rect.height / 2 };
   graph.scale = 1; graph.offsetX = 0; graph.offsetY = 0;
   graph.transition = null;
+  resizeCanvas();
   startGraphLoop(); click();
   setStatus('GRAPH — drag nodes · wheel to zoom · O for orbit');
 }
@@ -892,7 +975,15 @@ async function loadGraphData() {
         ...n,
         x: p ? p.x : cx + Math.cos(angle) * radius,
         y: p ? p.y : cy + Math.sin(angle) * radius * (1 - ecc * 0.5),
-        orbit: (p && p.orbit) ? p.orbit : { radius, angle, baseSpeed, ecc },
+        orbit: (p && p.orbit) ? p.orbit : {
+        radius, angle, baseSpeed,
+        // wider eccentricity spread (0.10–0.55) — real orbits vary a lot more
+        ecc: 0.10 + Math.random() * 0.45,
+        // each orbit's axis points a different way; sun sits at the focus along it
+        focusAngle: Math.random() * Math.PI * 2,
+        // fragment pattern offset so arcs don't line up between nodes
+        phase: Math.random() * Math.PI * 2,
+      },
         depth: 0,
         trail: [],
         trailMax: 12 + Math.round(20 * Math.min(1, baseSpeed / 0.55)),
@@ -969,12 +1060,28 @@ function stepOrbit(dtSec, ts) {
 
   for (const n of graph.nodes) {
     if (graph.dragging && graph.dragging.node === n) continue;
+    const pin = Cognitive.pinFor(n.id);
+    if (pin) {
+      n.x = pin[0]; n.y = pin[1];
+      n.depth = 0.5;
+      pushTrail(n);
+      continue;
+    }
     const o = n.orbit;
     o.angle += o.baseSpeed * dtSec * state.orbitSpeed;
-    const rx = o.radius;
-    const ry = o.radius * (1 - o.ecc * 0.5);
-    const tx = c.x + Math.cos(o.angle) * rx;
-    const ty = c.y + Math.sin(o.angle) * ry;
+    // Position on a true ellipse with the sun at a focus. The node travels the
+    // same curve the ring draws, so motion and ring agree instead of diverging.
+    const a = o.radius;
+    const e = o.ecc;
+    const b = a * Math.sqrt(Math.max(0.01, 1 - e * e));
+    const focusOffset = a * e;
+    const fa = o.focusAngle || 0;
+    const fx = c.x + Math.cos(fa) * focusOffset;
+    const fy = c.y + Math.sin(fa) * focusOffset;
+    const ex = Math.cos(o.angle) * a;
+    const ey = Math.sin(o.angle) * b;
+    const tx = fx + ex * Math.cos(fa) - ey * Math.sin(fa);
+    const ty = fy + ex * Math.sin(fa) + ey * Math.cos(fa);
 
     if (tr) {
       const f = tr.from.get(n.id);
@@ -1013,9 +1120,17 @@ function drawTrail(ctx, n, c) {
 function drawGraph(ts) {
   const ctx = els.graph.getContext('2d');
   const rect = els.graph.getBoundingClientRect();
-  ctx.clearRect(0, 0, rect.width, rect.height);
   const c = themeColors();
 
+  // Phosphor persistence: fade the previous frame instead of clearing it, so
+  // motion leaves a decaying afterglow. The fade is a solid fill of the graph
+  // backdrop at low alpha; crisp elements (grid, labels, tooltip) are redrawn
+  // every frame on top, so they never smear. Set to 1.0 to restore hard clears.
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.28)';
+  ctx.fillRect(0, 0, rect.width, rect.height);
+
+  // Stars re-draw at full strength each frame; the fade only dims old glow.
   for (const s of graph.stars) {
     const tw = 0.5 + 0.5 * Math.sin((ts / 1000) * s.sp + s.tw);
     ctx.globalAlpha = 0.22 + tw * 0.42;
@@ -1037,16 +1152,32 @@ function drawGraph(ts) {
   ctx.globalAlpha = 1;
 
   if (state.orbit) {
+    // Solar-system-accurate rings: the sun sits at a FOCUS, not the ellipse center.
+    // For semi-major a and eccentricity e, the focus is offset a*e from center.
+    // Each node gets its own focus angle and eccentricity, so no two rings match.
+    ctx.strokeStyle = c.fgDim;
+    ctx.lineWidth = 1 / graph.scale;
     for (const n of graph.nodes) {
       const o = n.orbit;
-      ctx.strokeStyle = c.fgDim;
-      ctx.globalAlpha = 0.14;
-      ctx.lineWidth = 1 / graph.scale;
-      ctx.setLineDash([5 / graph.scale, 7 / graph.scale]);
-      ctx.beginPath();
-      ctx.ellipse(graph.center.x, graph.center.y, o.radius, o.radius * (1 - o.ecc * 0.5), 0, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.setLineDash([]);
+      const a = o.radius;
+      const e = o.ecc;
+      const b = a * Math.sqrt(Math.max(0.01, 1 - e * e));
+      const focusOffset = a * e;
+      const fx = graph.center.x + Math.cos(o.focusAngle || 0) * focusOffset;
+      const fy = graph.center.y + Math.sin(o.focusAngle || 0) * focusOffset;
+      // fade rings by depth so near/far reads as distance
+      const depthFade = 0.10 + 0.10 * (((n.depth ?? 0) + 1) / 2);
+      ctx.globalAlpha = depthFade;
+      // fragmented arcs rather than a complete loop — suggestion, not blueprint
+      const segs = 3;
+      const arcLen = (Math.PI * 2) / segs;
+      const gapRatio = 0.42;
+      for (let s = 0; s < segs; s++) {
+        const a0 = s * arcLen + (o.phase || 0);
+        ctx.beginPath();
+        ctx.ellipse(fx, fy, a, b, o.focusAngle || 0, a0, a0 + arcLen * (1 - gapRatio));
+        ctx.stroke();
+      }
     }
     ctx.globalAlpha = 1;
   }
@@ -1058,7 +1189,9 @@ function drawGraph(ts) {
     const a = idMap.get(e.source), b = idMap.get(e.target);
     if (!a || !b) continue;
     ctx.strokeStyle = c.accent2;
-    ctx.globalAlpha = state.orbit ? 0.16 : 0.42;
+    // Orbit mode used to drop edges to 0.16 — links vanished, which is backwards:
+    // the links ARE the content. Alpha is free (compositing), so this costs nothing.
+    ctx.globalAlpha = state.orbit ? 0.30 : 0.42;
     ctx.lineWidth = 1.3 / graph.scale;
     ctx.shadowColor = c.glow; ctx.shadowBlur = 5;
     ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
@@ -1093,14 +1226,30 @@ function drawGraph(ts) {
     const hov = graph.hover && graph.hover.id === n.id;
     const baseR = 6 + Math.min(10, n.link_count * 2);
     let r = cur ? baseR + 4 : (hov ? baseR + 2 : baseR);
+    const glow = Cognitive.glowFor(n.id);
+    if (glow > 0 && !cur) r += glow * 5;
     let alpha = 1;
+
+    // Phosphor burn-in: stale notes dim. Graph-only by design — the sidebar
+    // already sorts by frecency, so duplicating decay there would double-encode.
+    // In orbit mode this MULTIPLIES into the depth alpha rather than replacing it,
+    // so both signals apply: depth = near/far, burn = fresh/forgotten.
+    const burn = burnInFactor(n.id);
+    const burnMul = cur ? 1 : (0.35 + 0.65 * burn);
     if (state.orbit) {
       const s = 0.72 + 0.38 * (((n.depth ?? 0) + 1) / 2);
       r *= s;
-      alpha = 0.45 + 0.55 * (((n.depth ?? 0) + 1) / 2);
+      alpha = (0.45 + 0.55 * (((n.depth ?? 0) + 1) / 2)) * burnMul;
+    } else if (!cur) {
+      alpha = burnMul;
     }
 
     ctx.globalAlpha = alpha;
+    if (glow > 0 && !cur) {
+      ctx.globalAlpha = alpha * (0.35 + 0.65 * glow);
+      ctx.shadowColor = c.glowStrong;
+      ctx.shadowBlur = 10 + glow * 22;
+    }
     ctx.shadowColor = c.glow;
     ctx.shadowBlur = cur ? 24 : (hov ? 18 : 12);
     ctx.fillStyle = cur ? c.accent : (hov ? c.accent2 : c.fg);
@@ -1424,6 +1573,8 @@ function wireEvents() {
     if (mod && e.shiftKey && /^[1-5]$/.test(e.key)) { e.preventDefault(); const i = +e.key - 1; if (THEMES[i]) { applyTheme(THEMES[i]); blip(); } return; }
     if (mod && e.shiftKey && e.key.toLowerCase() === 't') { e.preventDefault(); cycleTheme(); return; }
     if (mod && e.shiftKey && e.key.toLowerCase() === 'g') { e.preventDefault(); gitAction(); return; }
+    if (mod && e.shiftKey && e.key.toLowerCase() === 'k') { e.preventDefault(); Constellation.open(); return; }
+    if (mod && e.altKey && !e.shiftKey && e.key.toLowerCase() === 'c') { e.preventDefault(); Clock.toggleVisible(); return; }
     if (mod && !e.shiftKey && (e.key === '=' || e.key === '+')) { e.preventDefault(); applyVignette(state.vignette + 0.05); return; }
     if (mod && !e.shiftKey && e.key === '-') { e.preventDefault(); applyVignette(state.vignette - 0.05); return; }
 
@@ -1442,13 +1593,11 @@ function wireEvents() {
     }
   });
 
-  window.addEventListener('resize', () => {
-    if (state.graphOpen) {
-      resizeCanvas(); makeStars();
-      const rect = els.graph.getBoundingClientRect();
-      graph.center = { x: rect.width / 2, y: rect.height / 2 };
-    }
-  });
+  window.addEventListener('resize', handleResize);
+  if (typeof ResizeObserver !== 'undefined') {
+    const ro = new ResizeObserver(() => handleResize());
+    ro.observe(els.graph);
+  }
 }
 
 /* ================= First-run welcome ================= */
@@ -1530,6 +1679,242 @@ function showWelcome() {
 }
 
 /* ================= Init ================= */
+/* ================= Blank-Sheet Recall modal ================= */
+const RecallModal = {
+  offer(noteId) {
+    const seen = sessionStorage.getItem('rv-recall-skip-' + noteId);
+    if (seen) return;
+    const ov = document.createElement('div');
+    ov.id = 'recall-overlay';
+    ov.style.cssText = 'position:fixed;inset:0;z-index:9400;background:rgba(0,0,0,0.86);' +
+      'backdrop-filter:blur(3px);display:flex;align-items:center;justify-content:center;padding:24px;';
+    const panel = document.createElement('div');
+    panel.style.cssText = 'width:min(640px,94vw);max-height:86vh;overflow:auto;background:var(--bg-panel);' +
+      'border:1px solid var(--accent);border-radius:8px;box-shadow:0 0 50px var(--glow-strong);' +
+      'padding:22px;font-family:var(--font-mono);color:var(--fg);';
+    const h = document.createElement('h3');
+    h.textContent = '> RECALL: ' + noteId;
+    h.style.cssText = 'color:var(--accent);font-size:12px;letter-spacing:2px;margin:0 0 8px;';
+    const p = document.createElement('p');
+    p.textContent = 'Type everything you remember. The note is hidden until you submit.';
+    p.style.cssText = 'color:var(--fg-dim);font-size:12px;margin-bottom:10px;';
+    const timer = document.createElement('div');
+    timer.style.cssText = 'color:var(--fg-bright);font-size:11px;margin-bottom:8px;';
+    timer.textContent = '60s';
+    const ta = document.createElement('textarea');
+    ta.className = 'disfluent';
+    ta.style.cssText = 'width:100%;height:200px;background:var(--bg);color:var(--fg);border:1px solid var(--line);' +
+      'border-radius:4px;padding:10px;font-family:var(--font-mono);font-size:13px;resize:vertical;outline:none;';
+    const bar = document.createElement('div');
+    bar.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;margin-top:12px;';
+    const skip = document.createElement('button');
+    skip.textContent = '[ later ]';
+    skip.style.cssText = 'background:transparent;border:1px solid var(--line);color:var(--fg-dim);padding:6px 12px;' +
+      'border-radius:4px;font-family:var(--font-mono);cursor:pointer;';
+    const submit = document.createElement('button');
+    submit.textContent = '[ reveal & diff ]';
+    submit.style.cssText = 'background:var(--accent);border:1px solid var(--accent);color:var(--bg);padding:6px 12px;' +
+      'border-radius:4px;font-family:var(--font-mono);cursor:pointer;';
+    bar.appendChild(skip); bar.appendChild(submit);
+    panel.appendChild(h); panel.appendChild(p); panel.appendChild(timer); panel.appendChild(ta); panel.appendChild(bar);
+    ov.appendChild(panel); document.body.appendChild(ov);
+    ta.focus();
+
+    let remaining = 60;
+    const iv = setInterval(() => {
+      remaining -= 1;
+      timer.textContent = remaining + 's';
+      if (remaining <= 0) { clearInterval(iv); }
+    }, 1000);
+
+    const close = () => { clearInterval(iv); ov.remove(); };
+    skip.addEventListener('click', () => {
+      sessionStorage.setItem('rv-recall-skip-' + noteId, '1');
+      close();
+    });
+    submit.addEventListener('click', async () => {
+      const attempt = ta.value;
+      try {
+        const res = await invoke('submit_recall_diff', { noteId, attempt });
+        RecallModal.showDiff(ov, panel, res);
+      } catch (e) { setStatus('RECALL ERR: ' + e); }
+    });
+  },
+
+  showDiff(ov, panel, res) {
+    panel.innerHTML = '';
+    const h = document.createElement('h3');
+    h.textContent = '> RECALL SCORE: ' + Math.round(res.score * 100) + '%';
+    h.style.cssText = 'color:var(--accent);font-size:13px;letter-spacing:2px;margin:0 0 12px;';
+    panel.appendChild(h);
+    const mk = (label, items, color) => {
+      const d = document.createElement('div');
+      d.style.cssText = 'margin-bottom:10px;font-size:12px;line-height:1.5;';
+      const t = document.createElement('div');
+      t.textContent = label + ' (' + items.length + ')';
+      t.style.cssText = 'color:' + color + ';letter-spacing:1px;margin-bottom:3px;';
+      const b = document.createElement('div');
+      b.textContent = items.slice(0, 120).join('');
+      b.style.cssText = 'color:var(--fg-dim);word-break:break-word;';
+      d.appendChild(t); d.appendChild(b);
+      return d;
+    };
+    panel.appendChild(mk('REMEMBERED', res.remembered, 'var(--accent-2)'));
+    panel.appendChild(mk('MISSED', res.missed, '#ff6b2c'));
+    if (res.extraneous.length) panel.appendChild(mk('EXTRANEOUS', res.extraneous, 'var(--fg-dim)'));
+    const close = document.createElement('button');
+    close.textContent = '[ continue ]';
+    close.style.cssText = 'background:var(--accent);border:1px solid var(--accent);color:var(--bg);padding:6px 14px;' +
+      'border-radius:4px;font-family:var(--font-mono);cursor:pointer;margin-top:8px;';
+    close.addEventListener('click', () => ov.remove());
+    panel.appendChild(close);
+    setStatus('RECALL ' + Math.round(res.score * 100) + '%');
+  },
+};
+
+/* ================= Cognitive Engine (offline, deterministic) ================= */
+const Cognitive = {
+  enabled: false,
+  config: null,
+  activations: {},
+  pins: {},
+  lastDashboard: null,
+
+  async loadConfig() {
+    try {
+      this.config = await invoke('get_lab_config');
+      this.enabled = true;
+    } catch (_) { this.enabled = false; }
+  },
+
+  async loadPins(nodes) {
+    this.pins = {};
+    for (const n of nodes) {
+      try {
+        const p = await invoke('get_pinned_position', { noteId: n.id });
+        if (p) this.pins[n.id] = p;
+      } catch (_) {}
+    }
+  },
+
+  pinFor(id) {
+    if (!this.enabled || !this.config || !this.config.loci_pinning) return null;
+    return this.pins[id] || null;
+  },
+
+  async onNoteOpened(name) {
+    if (!this.enabled) return;
+    if (this.config.spreading_activation) {
+      try {
+        const res = await invoke('activate_node', { noteId: name });
+        this.activations = res.activations || {};
+      } catch (_) { this.activations = {}; }
+    }
+    if (this.config.context_anchors) {
+      try {
+        const anchor = await invoke('get_context_anchor', { noteId: name });
+        if (anchor && anchor.palette && THEMES.includes(anchor.palette)) {
+          applyTheme(anchor.palette);
+          setStatus('CONTEXT RESTORED: ' + anchor.time_bucket + ' / ' + anchor.palette);
+        }
+        if (anchor && anchor.tone_hz) {
+          beep(anchor.tone_hz, 0.18, 'sine', 0.04);
+        }
+      } catch (_) {}
+    }
+    if (this.config.blank_sheet_recall) {
+      try {
+        const due = await invoke('note_due_for_recall', { noteId: name });
+        if (due) RecallModal.offer(name);
+      } catch (_) {}
+    }
+  },
+
+  glowFor(id) {
+    if (!this.enabled) return 0;
+    return this.activations[id] || 0;
+  },
+
+  async recordAnchorOnSave(name) {
+    if (!this.enabled || !this.config.context_anchors) return;
+    try { await invoke('record_context_anchor', { noteId: name, palette: state.theme, toneHz: null }); }
+    catch (_) {}
+  },
+
+  async togglePinCurrent() {
+    if (!state.current) return;
+    const existing = this.pins[state.current];
+    if (existing) {
+      await invoke('toggle_pin_position', { noteId: state.current, coords: null });
+      delete this.pins[state.current];
+      setStatus('UNPINNED ' + state.current);
+    } else {
+      const node = graph.nodes.find((n) => n.id === state.current);
+      const coords = node ? [node.x, node.y] : [graph.center.x, graph.center.y];
+      await invoke('toggle_pin_position', { noteId: state.current, coords });
+      this.pins[state.current] = coords;
+      setStatus('PINNED ' + state.current);
+    }
+  },
+
+  async refreshDashboard() {
+    if (!this.enabled) return null;
+    try {
+      const d = await invoke('get_cognitive_dashboard');
+      this.lastDashboard = d;
+      this.renderWidget();
+      return d;
+    } catch (_) { return null; }
+  },
+
+  renderWidget() {
+    const d = this.lastDashboard;
+    if (!d) return;
+    let host = document.getElementById('cognitive-widget');
+    if (!host) {
+      host = document.createElement('div');
+      host.id = 'cognitive-widget';
+      const tl = document.getElementById('tag-list');
+      if (tl && tl.parentElement) tl.parentElement.insertBefore(host, tl.nextSibling);
+      else document.getElementById('sidebar')?.appendChild(host);
+    }
+    const good = d.sigma >= 1.0;
+    let html = '<h4>&gt; COGNITION</h4>';
+    html += '<div class="cw-row"><span>nodes / edges</span><b>' + d.node_count + ' / ' + d.edge_count + '</b></div>';
+    html += '<div class="cw-row"><span>small-world &sigma;</span><b class="cw-sigma ' + (good ? 'good' : 'bad') + '">' + d.sigma.toFixed(2) + '</b></div>';
+    html += '<div class="cw-row"><span>clustering C</span><b>' + d.clustering.toFixed(2) + '</b></div>';
+    if (d.structural_holes && d.structural_holes.length) {
+      html += '<div class="cw-loops"><div class="cw-row"><span>bridge gaps</span><b>' + d.structural_holes.length + '</b></div>';
+      for (const h of d.structural_holes.slice(0, 3)) {
+        html += '<div class="cw-hole">&harr; ' + h.a + ' &middot; ' + h.b + '</div>';
+      }
+      html += '</div>';
+    }
+    if (this.config && this.config.zeigarnik) {
+      html += '<div class="cw-loops"><div class="cw-row"><span>open loops</span><b>' + d.open_loop_count + '</b></div>';
+      for (const l of (d.open_loops || []).slice(0, 5)) {
+        html += '<div class="cw-loop" data-note="' + l.note + '">[' + l.kind + '] ' + (l.text || '').slice(0, 40) + '</div>';
+      }
+      html += '</div>';
+    }
+    host.innerHTML = html;
+    host.querySelectorAll('.cw-loop[data-note]').forEach((el) => {
+      el.addEventListener('click', () => { openNote(el.dataset.note); });
+    });
+  },
+
+  wireUI() {
+    window.addEventListener('keydown', (e) => {
+      const inField = /^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName);
+      if (inField) return;
+      if (e.key.toLowerCase() === 'p' && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        this.togglePinCurrent().catch(() => {});
+      }
+    });
+  },
+};
+
 async function init() {
   loadFrecency();
   let saved = 'amber';
@@ -1542,6 +1927,7 @@ async function init() {
   els.scanlines.classList.toggle('off', !state.scanOn);
   wireEvents();
   setupScrollSync();
+  try { if (typeof Clock !== 'undefined') Clock.init(); } catch (e) { console.error('[clock] init from init():', e); }
 
   await runBoot();
   showWelcome();
@@ -1550,6 +1936,694 @@ async function init() {
   setStatus('SYSTEM READY — press ? for the manual');
 
   refreshGitStatus();
+  await Cognitive.loadConfig();
+  Cognitive.wireUI();
+  if (Cognitive.enabled) Cognitive.refreshDashboard();
 }
 
 window.addEventListener('DOMContentLoaded', init);
+
+/* ============================================================
+   v0.4 — retro seven-segment clock / pomodoro / stopwatch
+   Modes: clock (wall time) · focus (25/5 pomodoro) · rabbit (stopwatch)
+   Ctrl+Alt+C toggles visibility. Right-click or click the mode label cycles modes.
+   Persists mode + visibility + segment-fill in localStorage (rv-clock-*).
+   ============================================================ */
+
+const Clock = (() => {
+  const MODES = ['clock', 'focus', 'rabbit'];
+  const FOCUS_WORK = 25 * 60;
+  const FOCUS_BREAK = 5 * 60;
+
+  // 3x5 pixel font — 1 = lit cell. Every digit is 15 cells, index 0..14.
+  const GLYPHS = {
+    '0': [1,1,1, 1,0,1, 1,0,1, 1,0,1, 1,1,1],
+    '1': [0,1,0, 0,1,0, 0,1,0, 0,1,0, 0,1,0],
+    '2': [1,1,1, 0,0,1, 1,1,1, 1,0,0, 1,1,1],
+    '3': [1,1,1, 0,0,1, 1,1,1, 0,0,1, 1,1,1],
+    '4': [1,0,1, 1,0,1, 1,1,1, 0,0,1, 0,0,1],
+    '5': [1,1,1, 1,0,0, 1,1,1, 0,0,1, 1,1,1],
+    '6': [1,1,1, 1,0,0, 1,1,1, 1,0,1, 1,1,1],
+    '7': [1,1,1, 0,0,1, 0,1,0, 0,1,0, 0,1,0],
+    '8': [1,1,1, 1,0,1, 1,1,1, 1,0,1, 1,1,1],
+    '9': [1,1,1, 1,0,1, 1,1,1, 0,0,1, 1,1,1],
+  };
+
+  const st = {
+    mode: 'clock',
+    visible: true,
+    segments: true,
+    running: false,
+    focusPhase: 'work',   // work | break
+    focusLeft: FOCUS_WORK,
+    stopMs: 0,
+    stopStart: 0,
+    ticker: null,
+    rafId: null,
+    lastPaint: 0,
+  };
+
+  let root, labelEl, digitsEl, toggleBtn;
+
+  function load() {
+    try {
+      st.mode = localStorage.getItem('rv-clock-mode') || 'clock';
+      st.visible = localStorage.getItem('rv-clock-visible') !== '0';
+      st.segments = localStorage.getItem('rv-clock-segments') !== '0';
+    } catch (_) {}
+    if (!MODES.includes(st.mode)) st.mode = 'clock';
+  }
+  function save() {
+    try {
+      localStorage.setItem('rv-clock-mode', st.mode);
+      localStorage.setItem('rv-clock-visible', st.visible ? '1' : '0');
+      localStorage.setItem('rv-clock-segments', st.segments ? '1' : '0');
+    } catch (_) {}
+  }
+
+  function pad(n) { return String(n).padStart(2, '0'); }
+
+  // returns array of {ch} or {colon:true}
+  function currentGlyphs() {
+    let h, m, s;
+    if (st.mode === 'clock') {
+      const d = new Date();
+      h = d.getHours(); m = d.getMinutes(); s = d.getSeconds();
+    } else if (st.mode === 'focus') {
+      const t = Math.max(0, st.focusLeft);
+      h = Math.floor(t / 3600); m = Math.floor((t % 3600) / 60); s = t % 60;
+    } else {
+      const ms = st.stopMs + (st.running ? (performance.now() - st.stopStart) : 0);
+      const t = Math.floor(ms / 1000);
+      h = Math.floor(t / 3600); m = Math.floor((t % 3600) / 60); s = t % 60;
+    }
+    const parts = [];
+    const hh = pad(h);
+    parts.push(hh[0], hh[1], { colon: true });
+    const mm = pad(m);
+    parts.push(mm[0], mm[1], { colon: true });
+    const ss = pad(s);
+    parts.push(ss[0], ss[1]);
+    return parts;
+  }
+
+  function buildDigit(ch) {
+    const d = document.createElement('div');
+    d.className = 'seg-digit';
+    const g = GLYPHS[ch] || GLYPHS['0'];
+    for (let i = 0; i < 15; i++) {
+      const c = document.createElement('span');
+      c.className = 'seg-cell' + (g[i] ? ' on' : '');
+      d.appendChild(c);
+    }
+    return d;
+  }
+
+  function buildColon() {
+    const c = document.createElement('div');
+    c.className = 'seg-colon';
+    c.innerHTML = '<i></i><i></i>';
+    return c;
+  }
+
+  function paint() {
+    if (!digitsEl) return;
+    const parts = currentGlyphs();
+    // Reuse nodes if the count matches (it always does: 6 digits + 2 colons)
+    const want = parts.length;
+    const have = digitsEl.children.length;
+    if (have !== want) {
+      digitsEl.innerHTML = '';
+      for (const p of parts) digitsEl.appendChild(p.colon ? buildColon() : buildDigit(p));
+      return;
+    }
+    for (let i = 0; i < want; i++) {
+      const p = parts[i];
+      const node = digitsEl.children[i];
+      if (p.colon) continue;
+      const cells = node.children;
+      const g = GLYPHS[p] || GLYPHS['0'];
+      for (let k = 0; k < 15; k++) {
+        cells[k].classList.toggle('on', !!g[k]);
+      }
+    }
+  }
+
+  function loop(ts) {
+    if (!st.visible) { st.rafId = null; return; }
+    // throttle paint to ~4fps: a notes app doesn't need a 60Hz clock
+    if (ts - st.lastPaint > 240) {
+      st.lastPaint = ts;
+      if (st.running && st.mode === 'focus') {
+        if (st.focusLeft > 0) {
+          st.focusLeft -= 1;
+          if (st.focusLeft === 0) onFocusComplete();
+        }
+        paint();
+      } else {
+        paint();
+      }
+    }
+    st.rafId = requestAnimationFrame(loop);
+  }
+
+  function ensureLoop() {
+    if (!st.rafId && st.visible) {
+      st.lastPaint = 0;
+      st.rafId = requestAnimationFrame(loop);
+    }
+  }
+
+  function onFocusComplete() {
+    try { chime(); } catch (_) {}
+    root.classList.add('focus-done');
+    if (st.focusPhase === 'work') {
+      st.focusPhase = 'break';
+      st.focusLeft = FOCUS_BREAK;
+      setStatus('FOCUS COMPLETE — 5 MIN BREAK');
+    } else {
+      st.focusPhase = 'work';
+      st.focusLeft = FOCUS_WORK;
+      setStatus('BREAK OVER — BACK TO WORK');
+    }
+    setTimeout(() => root.classList.remove('focus-done'), 2500);
+  }
+
+  function setMode(m) {
+    if (!MODES.includes(m)) return;
+    st.mode = m;
+    st.running = false;
+    st.focusPhase = 'work';
+    st.focusLeft = FOCUS_WORK;
+    st.stopMs = 0; st.stopStart = 0;
+    root.dataset.mode = m;
+    labelEl.textContent = m === 'clock' ? 'CLK' : m === 'focus' ? 'FOC' : 'RBT';
+    syncRunningUI();
+    paint();
+    save();
+    ensureLoop();
+    try { blip(); } catch (_) {}
+  }
+
+  function cycleMode() {
+    const i = MODES.indexOf(st.mode);
+    setMode(MODES[(i + 1) % MODES.length]);
+  }
+
+  function syncRunningUI() {
+    root.classList.toggle('running', st.running);
+    root.classList.toggle('focus-run', st.running && st.mode === 'focus');
+    toggleBtn.textContent = st.running ? '[ ‖ ]' : '[ ▸ ]';
+    toggleBtn.classList.toggle('on', st.running);
+  }
+
+  function toggleRun() {
+    if (st.mode === 'clock') {
+      // clock has nothing to run; treat as mode cycle so the button is never dead
+      cycleMode();
+      return;
+    }
+    st.running = !st.running;
+    if (st.mode === 'rabbit') {
+      if (st.running) st.stopStart = performance.now();
+      else st.stopMs += performance.now() - st.stopStart;
+    }
+    syncRunningUI();
+    ensureLoop();
+    try { click(); } catch (_) {}
+  }
+
+  function reset() {
+    st.running = false;
+    if (st.mode === 'focus') { st.focusPhase = 'work'; st.focusLeft = FOCUS_WORK; }
+    else if (st.mode === 'rabbit') { st.stopMs = 0; st.stopStart = 0; }
+    syncRunningUI();
+    paint();
+    try { blip(); } catch (_) {}
+  }
+
+  function toggleVisible(force) {
+    st.visible = force !== undefined ? !!force : !st.visible;
+    root.classList.toggle('hidden-clock', !st.visible);
+    save();
+    if (st.visible) ensureLoop();
+    else if (st.rafId) { cancelAnimationFrame(st.rafId); st.rafId = null; }
+    try { click(); } catch (_) {}
+  }
+
+  function toggleSegments() {
+    st.segments = !st.segments;
+    root.classList.toggle('no-segments', !st.segments);
+    save();
+    try { blip(); } catch (_) {}
+  }
+
+  let initialized = false;
+
+  function init() {
+    if (initialized) return;
+    root = document.getElementById('seg-clock');
+    if (!root) return;
+    initialized = true;
+    labelEl = document.getElementById('seg-mode-label');
+    digitsEl = document.getElementById('seg-digits');
+    toggleBtn = document.getElementById('seg-toggle');
+
+    load();
+    root.dataset.mode = st.mode;
+    labelEl.textContent = st.mode === 'clock' ? 'CLK' : st.mode === 'focus' ? 'FOC' : 'RBT';
+    root.classList.toggle('hidden-clock', !st.visible);
+    root.classList.toggle('no-segments', !st.segments);
+    paint();
+    syncRunningUI();
+    ensureLoop();
+
+    // clicks
+    labelEl.addEventListener('click', (e) => { e.stopPropagation(); cycleMode(); });
+    labelEl.addEventListener('contextmenu', (e) => { e.preventDefault(); cycleMode(); });
+    root.addEventListener('click', (e) => {
+      if (e.target === toggleBtn || e.target === labelEl) return;
+      toggleRun();
+    });
+    root.addEventListener('dblclick', (e) => { e.preventDefault(); reset(); });
+    root.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      if (e.shiftKey) toggleSegments();
+      else cycleMode();
+    });
+    toggleBtn.addEventListener('click', (e) => { e.stopPropagation(); toggleRun(); });
+  }
+
+  return { init, toggleVisible, cycleMode, toggleSegments, setMode, reset, _st: st };
+})();
+
+// Boot the clock deterministically: run immediately if the DOM is already parsed,
+// otherwise on DOMContentLoaded. Log failures loudly instead of swallowing them.
+function bootClock() {
+  try {
+    Clock.init();
+    console.log('[clock] init ok — mode:', Clock._st.mode, 'visible:', Clock._st.visible, 'node:', !!document.getElementById('seg-clock'));
+  } catch (e) {
+    console.error('[clock] init FAILED:', e);
+  }
+}
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', bootClock);
+} else {
+  bootClock();
+}
+
+
+/* ============================================================
+   v0.6 — [[wikilink]] autocomplete
+   Fires when the caret sits inside an unclosed [[...]]. Filters vault note
+   names by the text after [[. Enter/Tab inserts, Esc dismisses, arrows move.
+   Reuses the palette's fuzzyMatch. No backend calls.
+   ============================================================ */
+
+const WikiLink = (() => {
+  const st = { open: false, idx: 0, items: [], start: -1, query: '' };
+  let menu;
+
+  function esc(s) {
+    return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  /// Detect an unclosed `[[` before the caret on the current line.
+  /// Returns {start, query} or null.
+  function detect() {
+    const val = els.editor.value;
+    const caret = els.editor.selectionStart;
+    if (els.editor.selectionStart !== els.editor.selectionEnd) return null;
+    const lineStart = val.lastIndexOf('\n', caret - 1) + 1;
+    const before = val.slice(lineStart, caret);
+    const open = before.lastIndexOf('[[');
+    if (open === -1) return null;
+    const inner = before.slice(open + 2);
+    // an already-closed link or a nested bracket means we're not in a fresh open
+    if (inner.includes(']]') || inner.includes('[') || inner.includes('|')) return null;
+    return { start: lineStart + open, query: inner };
+  }
+
+  function buildItems(query) {
+    const q = query.trim();
+    const names = state.notes.map((n) => n.name);
+    let scored = [];
+    for (const name of names) {
+      const m = fuzzyMatch(q, name);
+      if (m) scored.push({ name, score: m.score, isNew: false });
+    }
+    scored.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
+    scored = scored.slice(0, 8);
+
+    // offer to create when there's a query and no exact match
+    const exact = q && names.some((n) => n.toLowerCase() === q.toLowerCase());
+    if (q && !exact) scored.push({ name: q, score: -1, isNew: true });
+    return scored;
+  }
+
+  function render() {
+    if (!st.items.length) {
+      menu.innerHTML = '<div class="wl-empty">no matches — Enter creates</div>';
+      menu.classList.remove('hidden');
+      position();
+      return;
+    }
+    menu.innerHTML = st.items.map((it, i) => {
+      const cls = 'wl-item' + (i === st.idx ? ' sel' : '');
+      const tag = it.isNew ? '<span class="wl-new">NEW</span>' : '';
+      return `<div class="${cls}" data-i="${i}"><span>${esc(it.name)}</span>${tag}</div>`;
+    }).join('');
+    menu.classList.remove('hidden');
+    menu.querySelectorAll('.wl-item').forEach((el) => {
+      el.addEventListener('mousedown', (e) => { e.preventDefault(); accept(Number(el.dataset.i)); });
+    });
+    position();
+  }
+
+  /// Anchor the menu near the caret using a mirror div is overkill; place it
+  /// under the editor's top-left plus a rough line offset. Good enough and cheap.
+  function position() {
+    const val = els.editor.value;
+    const caret = els.editor.selectionStart;
+    const lineNo = val.slice(0, caret).split('\n').length - 1;
+    const lh = parseFloat(getComputedStyle(els.editor).lineHeight) || 22;
+    const rect = els.editor.getBoundingClientRect();
+    const wrapRect = menu.parentElement.getBoundingClientRect();
+    const y = (rect.top - wrapRect.top) + (lineNo * lh) - els.editor.scrollTop + lh + 4;
+    const x = Math.min(24, Math.max(0, rect.left - wrapRect.left + 24));
+    menu.style.top = Math.max(0, y) + 'px';
+    menu.style.left = x + 'px';
+  }
+
+  function refresh() {
+    const d = detect();
+    if (!d) { close(); return; }
+    st.open = true;
+    st.start = d.start;
+    st.query = d.query;
+    st.items = buildItems(d.query);
+    st.idx = 0;
+    render();
+  }
+
+  function close() {
+    if (!st.open) return;
+    st.open = false;
+    st.items = [];
+    st.start = -1;
+    menu.classList.add('hidden');
+  }
+
+  function accept(i) {
+    if (i === undefined) i = st.idx;
+    const it = st.items[i];
+    if (!it) return;
+    const val = els.editor.value;
+    const caret = els.editor.selectionStart;
+    const insert = `[[${it.name}]]`;
+    els.editor.value = val.slice(0, st.start) + insert + val.slice(caret);
+    const pos = st.start + insert.length;
+    els.editor.selectionStart = els.editor.selectionEnd = pos;
+    close();
+    state.dirty = true;
+    renderPreview();
+    updateStatusBar();
+    try { blip(); } catch (_) {}
+    els.editor.focus();
+  }
+
+  function move(delta) {
+    if (!st.items.length) return;
+    st.idx = (st.idx + delta + st.items.length) % st.items.length;
+    menu.querySelectorAll('.wl-item').forEach((el, i) => el.classList.toggle('sel', i === st.idx));
+  }
+
+  function init() {
+    menu = document.getElementById('wikilink-menu');
+    if (!menu || menu.dataset.wired) return;
+    menu.dataset.wired = '1';
+
+    els.editor.addEventListener('input', refresh);
+    els.editor.addEventListener('click', () => { if (st.open) refresh(); else close(); });
+    els.editor.addEventListener('blur', () => setTimeout(close, 120));
+    els.editor.addEventListener('scroll', () => { if (st.open) position(); });
+
+    els.editor.addEventListener('keydown', (e) => {
+      if (!st.open) return;
+      if (e.key === 'Escape') { e.preventDefault(); close(); return; }
+      if (e.key === 'ArrowDown') { e.preventDefault(); move(1); return; }
+      if (e.key === 'ArrowUp') { e.preventDefault(); move(-1); return; }
+      if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); accept(); return; }
+    }, true); // capture, so we beat the editor's own slash/Tab handlers
+  }
+
+  return { init, close, refresh, _st: st };
+})();
+
+(function bootWikiLink() {
+  const go = () => { try { WikiLink.init(); } catch (e) { console.error('[wikilink] init:', e); } };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', go);
+  else go();
+})();
+
+
+/* ============================================================
+   v0.8 — 3D constellation view
+   Notes as a rotating point cloud; links as faint lines. Self-contained
+   overlay (no HTML/CSS changes). Positions are deterministic per note
+   (FNV-1a hash -> unit sphere) so the shape is stable across opens.
+   Data source: get_graph_data (nodes + edges). Controls: drag spin,
+   wheel zoom, Esc / backdrop close. Ctrl+Shift+K or palette.
+   ============================================================ */
+
+const Constellation = (() => {
+  let overlay = null, canvas = null, ctx = null;
+  let raf = null, running = false, lastTs = 0;
+  let pts = [], links = [], screen = new Map();
+  let rotY = 0, rotX = -0.22;
+  const VEL_Y = 0.14;
+  let zoom = 1, hover = null, drag = null;
+  let onKey = null, onMove = null, onUp = null, onResize = null;
+
+  const FOCAL = 3.2;
+
+  function hash01(s) {
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    return (h >>> 0) / 4294967296;
+  }
+
+  function unitSphere(seed) {
+    const u = hash01(seed + '#u');
+    const v = hash01(seed + '#v');
+    const theta = u * Math.PI * 2;
+    const phi = Math.acos(2 * v - 1);
+    const sp = Math.sin(phi);
+    return { x: sp * Math.cos(theta), y: Math.cos(phi), z: sp * Math.sin(theta) };
+  }
+
+  function spin(p) {
+    const cy = Math.cos(rotY), sy = Math.sin(rotY);
+    const x1 = p.x * cy - p.z * sy;
+    const z1 = p.x * sy + p.z * cy;
+    const cx = Math.cos(rotX), sx = Math.sin(rotX);
+    const y2 = p.y * cx - z1 * sx;
+    const z2 = p.y * sx + z1 * cx;
+    return { x: x1, y: y2, z: z2 };
+  }
+
+  function project(p, w, h) {
+    const R = Math.min(w, h) * 0.33 * zoom;
+    const k = FOCAL / Math.max(0.4, p.z + FOCAL);
+    return { x: w / 2 + p.x * R * k, y: h / 2 + p.y * R * k, k: k, z: p.z };
+  }
+
+  function fit() {
+    const dpr = window.devicePixelRatio || 1;
+    const r = canvas.getBoundingClientRect();
+    canvas.width = Math.max(1, Math.round(r.width * dpr));
+    canvas.height = Math.max(1, Math.round(r.height * dpr));
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { w: r.width, h: r.height };
+  }
+
+  function draw(ts) {
+    if (!running) return;
+    const dt = lastTs ? Math.min(0.05, (ts - lastTs) / 1000) : 0;
+    lastTs = ts;
+    if (!drag) rotY += VEL_Y * dt;
+
+    const dim = fit();
+    const w = dim.w, h = dim.h;
+    const c = themeColors();
+
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = 'rgba(0,0,0,0.40)';
+    ctx.fillRect(0, 0, w, h);
+
+    const halo = ctx.createRadialGradient(w / 2, h / 2, 2, w / 2, h / 2, Math.min(w, h) * 0.55);
+    halo.addColorStop(0, 'rgba(255,140,20,0.10)');
+    halo.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = halo;
+    ctx.fillRect(0, 0, w, h);
+
+    screen = new Map();
+    for (const p of pts) screen.set(p.id, project(spin(p.pos), w, h));
+
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = c.accent2;
+    for (const l of links) {
+      const a = screen.get(l.a), b = screen.get(l.b);
+      if (!a || !b) continue;
+      const near = 1 - (((a.z + b.z) / 2) + 1) / 2;
+      ctx.globalAlpha = 0.03 + 0.20 * near;
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+
+    const order = pts.slice().sort((p, q) => screen.get(p.id).z - screen.get(q.id).z);
+    ctx.textAlign = 'center';
+    for (const p of order) {
+      const s = screen.get(p.id);
+      const near = 1 - (s.z + 1) / 2;
+      const base = 1.6 + Math.min(6, p.links * 1.2);
+      const r = (hover === p.id ? base * 1.5 : base) * s.k;
+
+      ctx.globalAlpha = 0.30 + 0.70 * near;
+      ctx.fillStyle = hover === p.id ? c.accent : (p.links > 2 ? c.fg : c.fgDim);
+      ctx.shadowColor = c.glowStrong;
+      ctx.shadowBlur = (hover === p.id ? 18 : 10) * s.k;
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, Math.max(1, r), 0, Math.PI * 2);
+      ctx.fill();
+      ctx.shadowBlur = 0;
+
+      if (hover === p.id || (near > 0.84 && p.links > 3)) {
+        ctx.globalAlpha = 0.88;
+        ctx.fillStyle = hover === p.id ? c.fg : c.fgDim;
+        ctx.font = '11px monospace';
+        ctx.fillText(p.label, s.x, s.y - Math.max(1, r) - 6);
+      }
+    }
+    ctx.globalAlpha = 1;
+
+    raf = requestAnimationFrame(draw);
+  }
+
+  function hitTest(x, y) {
+    let best = null, bestD = 18;
+    for (const p of pts) {
+      const s = screen.get(p.id);
+      if (!s) continue;
+      const d = Math.hypot(s.x - x, s.y - y);
+      if (d < bestD) { bestD = d; best = p.id; }
+    }
+    return best;
+  }
+
+  function buildOverlay() {
+    overlay = document.createElement('div');
+    overlay.id = 'constellation-overlay';
+    overlay.style.cssText = 'position:fixed;inset:0;z-index:9450;background:rgba(0,0,0,0.86);' +
+      'backdrop-filter:blur(3px);display:flex;align-items:center;justify-content:center;flex-direction:column;padding:24px;';
+
+    canvas = document.createElement('canvas');
+    canvas.style.cssText = 'width:min(1100px,92vw);height:min(720px,84vh);border:1px solid var(--accent);' +
+      'border-radius:8px;box-shadow:0 0 44px var(--glow-strong);cursor:grab;touch-action:none;';
+
+    const hint = document.createElement('div');
+    hint.textContent = '[ drag to spin · wheel to zoom · esc or click outside to close ]';
+    hint.style.cssText = 'margin-top:12px;font-family:var(--font-mono);font-size:11px;' +
+      'letter-spacing:1px;color:var(--fg-dim);opacity:.7;';
+
+    overlay.appendChild(canvas);
+    overlay.appendChild(hint);
+    document.body.appendChild(overlay);
+    ctx = canvas.getContext('2d');
+
+    canvas.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      drag = { x: e.clientX, y: e.clientY };
+      canvas.style.cursor = 'grabbing';
+    });
+    canvas.addEventListener('mousemove', (e) => {
+      if (drag) return;
+      const r = canvas.getBoundingClientRect();
+      hover = hitTest(e.clientX - r.left, e.clientY - r.top);
+      canvas.style.cursor = hover ? 'pointer' : 'grab';
+    });
+    canvas.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      zoom = Math.max(0.55, Math.min(2.4, zoom * (e.deltaY < 0 ? 1.08 : 1 / 1.08)));
+    }, { passive: false });
+    overlay.addEventListener('mousedown', (e) => { if (e.target === overlay) close(); });
+
+    onMove = (e) => {
+      if (!drag) return;
+      rotY += (e.clientX - drag.x) * 0.006;
+      rotX = Math.max(-1.45, Math.min(1.45, rotX + (e.clientY - drag.y) * 0.006));
+      drag = { x: e.clientX, y: e.clientY };
+    };
+    onUp = () => { drag = null; if (canvas) canvas.style.cursor = 'grab'; };
+    onKey = (e) => { if (e.key === 'Escape') { e.preventDefault(); close(); } };
+    onResize = () => { if (canvas) fit(); };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('resize', onResize);
+  }
+
+  async function open() {
+    if (running) return;
+    let data;
+    try { data = await invoke('get_graph_data'); }
+    catch (e) { setStatus('CONSTELLATION ERR: ' + e); return; }
+
+    const ns = (data && data.nodes) || [];
+    if (!ns.length) { setStatus('CONSTELLATION: vault empty'); return; }
+
+    pts = ns.map((n) => ({
+      id: n.id,
+      label: n.label || n.id,
+      links: n.link_count || 0,
+      pos: unitSphere(n.id),
+    }));
+    const ids = new Set(pts.map((p) => p.id));
+    links = ((data && data.edges) || [])
+      .filter((e) => ids.has(e.source) && ids.has(e.target))
+      .map((e) => ({ a: e.source, b: e.target }));
+
+    buildOverlay();
+    running = true;
+    rotY = 0; rotX = -0.22; zoom = 1; hover = null; drag = null; lastTs = 0;
+    fit();
+    raf = requestAnimationFrame(draw);
+    try { blip(); } catch (_) {}
+    setStatus('CONSTELLATION — ' + pts.length + ' notes / ' + links.length + ' links');
+  }
+
+  function close() {
+    if (!running) return;
+    running = false;
+    if (raf) { cancelAnimationFrame(raf); raf = null; }
+    window.removeEventListener('mousemove', onMove);
+    window.removeEventListener('mouseup', onUp);
+    window.removeEventListener('keydown', onKey);
+    window.removeEventListener('resize', onResize);
+    if (overlay && overlay.parentNode) overlay.parentNode.removeChild(overlay);
+    overlay = null; canvas = null; ctx = null;
+    pts = []; links = []; screen = new Map(); hover = null; drag = null;
+    try { click(); } catch (_) {}
+    setStatus('SYSTEM READY');
+  }
+
+  return { open, close, isOpen: () => running };
+})();

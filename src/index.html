@@ -55,6 +55,12 @@
     <button class="ab-btn" id="btn-focus" title="Focus mode (Ctrl+.)">focus</button>
     <button class="ab-btn" id="btn-rabbit" title="Rabbit hole">rabbit</button>
     <button class="ab-btn" id="btn-help" title="Field manual (F1)">manual</button>
+    <span class="ab-sep">|</span>
+    <div id="seg-clock" class="seg-clock" data-mode="clock" title="Click: start/pause · Dbl-click: reset · Right-click: mode · Ctrl+Alt+C: toggle">
+      <span class="seg-mode" id="seg-mode-label">CLK</span>
+      <div class="seg-digits" id="seg-digits" aria-hidden="true"></div>
+      <button class="seg-btn" id="seg-toggle" title="Toggle clock (Ctrl+Alt+C)">[ ]</button>
+    </div>
     <span class="ab-spacer"></span>
     <span class="ab-status" id="status-line">:: SYSTEM READY ::</span>
   </div>
@@ -88,6 +94,7 @@
         <div class="editor-wrap">
           <textarea id="editor" spellcheck="false" placeholder="# begin transmission...  (/ for blocks)"></textarea>
           <div id="slash-menu" class="hidden"></div>
+          <div id="wikilink-menu" class="hidden"></div>
         </div>
       </div>
       <div id="divider"></div>

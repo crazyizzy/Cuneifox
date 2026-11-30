@@ -4,6 +4,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use walkdir::WalkDir;
+use std::sync::Mutex;
+
+pub mod cognitive_engine;
+pub mod search_engine;
+use cognitive_engine::{
+    CognitiveDashboardPayload, ContextAnchor, ExperimentalLabConfig, NodeActivationPayload,
+    OpenLoop, RecallDiffResult,
+};
 
 /// Resolve the vault directory deterministically, independent of the process
 /// CWD. `CARGO_MANIFEST_DIR` points at `src-tauri/` at compile time; the vault
@@ -17,13 +25,13 @@ fn vault_dir() -> PathBuf {
     PathBuf::from("vault")
 }
 
-fn ensure_vault() -> std::io::Result<PathBuf> {
+pub(crate) fn ensure_vault() -> std::io::Result<PathBuf> {
     let dir = vault_dir();
     fs::create_dir_all(&dir)?;
     Ok(dir)
 }
 
-fn is_markdown(p: &Path) -> bool {
+pub(crate) fn is_markdown(p: &Path) -> bool {
     p.extension()
         .and_then(|e| e.to_str())
         .map(|e| e.eq_ignore_ascii_case("md"))
@@ -33,7 +41,7 @@ fn is_markdown(p: &Path) -> bool {
 /// Guard against path traversal: only plain file names inside the vault.
 /// Also rejects NUL bytes and refuses to follow symlinks (a malicious or
 /// cloned vault could contain `evil.md -> ~/.ssh/authorized_keys`).
-fn safe_path(name: &str) -> Result<PathBuf, String> {
+pub(crate) fn safe_path(name: &str) -> Result<PathBuf, String> {
     let cleaned = name.trim().trim_end_matches(".md");
     if cleaned.is_empty()
         || cleaned.contains('/')
@@ -245,6 +253,25 @@ fn search_notes(query: String) -> Result<Vec<NoteMeta>, String> {
     Ok(hits)
 }
 
+/// Ranked full-text search: BM25 term scoring + character-trigram fuzzy
+/// matching, with marked snippets. Reads the vault, delegates all scoring
+/// to `search_engine` (kept pure/testable).
+#[tauri::command]
+fn ranked_search(query: String, limit: Option<usize>) -> Result<Vec<search_engine::SearchHit>, String> {
+    if query.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let all = list_notes()?;
+    let mut docs: Vec<(String, String)> = Vec::with_capacity(all.len());
+    for note in all {
+        let path = safe_path(&note.name)?;
+        let body = fs::read_to_string(&path).unwrap_or_default();
+        docs.push((note.name, body));
+    }
+    let cap = limit.unwrap_or(20).clamp(1, 100);
+    Ok(search_engine::ranked_search(&docs, &query, cap))
+}
+
 /// Extract `::tag` tokens from markdown text (word-boundary, skips fenced code).
 /// `::` is used instead of `#` so markdown headings never register as tags.
 fn extract_tags(text: &str) -> Vec<String> {
@@ -288,7 +315,7 @@ fn extract_tags(text: &str) -> Vec<String> {
 }
 
 /// Extract [[wikilink]] targets from markdown text.
-fn extract_links(text: &str) -> Vec<String> {
+pub(crate) fn extract_links(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut links = Vec::new();
     let mut i = 0;
@@ -554,19 +581,143 @@ fn sync_vault_blocking() -> SyncResult {
     }
 }
 
-/// Minimal timestamp without pulling in chrono: seconds since epoch formatted
-/// as `YYYY-MM-DD HH:MM:SS UTC` via `date -u`. Falls back to epoch seconds.
+/// UTC timestamp as `YYYY-MM-DD HH:MM:SS UTC`. Uses chrono directly — no
+/// subprocess spawn, and no `date` binary dependency on mobile targets.
 fn chrono_like_timestamp() -> String {
-    match Command::new("date").arg("-u").arg("+%Y-%m-%d %H:%M:%S UTC").output() {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
-        _ => format!(
-            "{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0)
-        ),
+    chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC").to_string()
+}
+
+/* ==================== related notes (token similarity) ==================== */
+
+#[derive(Serialize)]
+struct RelatedNote {
+    name: String,
+    score: f64,
+}
+
+/// Lowercase alphanumeric words of 3+ chars. Deliberately dumb: no stemming,
+/// no stopword list. Jaccard over this is cheap and deterministic.
+fn tokenize_for_similarity(s: &str) -> std::collections::HashSet<String> {
+    s.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 3)
+        .map(|w| w.to_lowercase())
+        .collect()
+}
+
+fn related_notes_impl(note_id: &str, limit: usize) -> Result<Vec<RelatedNote>, String> {
+    let dir = ensure_vault().map_err(|e| e.to_string())?;
+    let target_path = safe_path(note_id)?;
+    let target = fs::read_to_string(&target_path).map_err(|e| e.to_string())?;
+    let target_tokens = tokenize_for_similarity(&target);
+    if target_tokens.is_empty() {
+        return Ok(Vec::new());
     }
+
+    let mut out: Vec<RelatedNote> = Vec::new();
+    let entries = fs::read_dir(&dir).map_err(|e| e.to_string())?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() || !is_markdown(&p) {
+            continue;
+        }
+        let stem = match p.file_stem().and_then(|s| s.to_str()) {
+            Some(s) => s,
+            None => continue,
+        };
+        if stem.eq_ignore_ascii_case(note_id) {
+            continue;
+        }
+        let body = fs::read_to_string(&p).unwrap_or_default();
+        let toks = tokenize_for_similarity(&body);
+        if toks.is_empty() {
+            continue;
+        }
+        let inter = target_tokens.intersection(&toks).count() as f64;
+        let union = target_tokens.union(&toks).count() as f64;
+        let score = if union > 0.0 { inter / union } else { 0.0 };
+        if score > 0.02 {
+            out.push(RelatedNote { name: stem.to_string(), score });
+        }
+    }
+
+    out.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    out.truncate(limit);
+    Ok(out)
+}
+
+#[tauri::command]
+async fn related_notes(name: String, limit: Option<usize>) -> Result<Vec<RelatedNote>, String> {
+    let lim = limit.unwrap_or(8).clamp(1, 50);
+    tauri::async_runtime::spawn_blocking(move || related_notes_impl(&name, lim))
+        .await
+        .map_err(|e| format!("related task failed: {e}"))?
+}
+
+/* ==================== backlinks with context ==================== */
+
+#[derive(Serialize)]
+struct BacklinkHit {
+    note: String,
+    line_no: usize,
+    context: String,
+    linked: bool,   // true = real [[wikilink]], false = bare mention
+}
+
+/// Find every note that references `name`, either as a [[wikilink]] or as a
+/// bare word. Returns one hit per matching line so the UI can show context.
+fn backlinks_impl(name: &str, include_mentions: bool) -> Result<Vec<BacklinkHit>, String> {
+    let dir = ensure_vault().map_err(|e| e.to_string())?;
+    let needle = name.trim().to_lowercase();
+    if needle.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mention_re = regex::Regex::new(&format!(r"(?i)\b{}\b", regex::escape(&needle)))
+        .map_err(|e| e.to_string())?;
+
+    let mut out: Vec<BacklinkHit> = Vec::new();
+    let entries = fs::read_dir(&dir).map_err(|e| e.to_string())?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() || !is_markdown(&p) { continue; }
+        let stem = match p.file_stem().and_then(|s| s.to_str()) {
+            Some(s) => s.to_string(),
+            None => continue,
+        };
+        if stem.eq_ignore_ascii_case(name) { continue; }
+        let body = match fs::read_to_string(&p) { Ok(b) => b, Err(_) => continue };
+        let links = extract_links(&body);
+        let links_this = links.iter().any(|l| l.eq_ignore_ascii_case(name));
+
+        for (i, line) in body.lines().enumerate() {
+            let has_link = line.to_lowercase().contains(&format!("[[{}", needle));
+            if has_link {
+                out.push(BacklinkHit {
+                    note: stem.clone(),
+                    line_no: i + 1,
+                    context: line.trim().chars().take(160).collect(),
+                    linked: true,
+                });
+            } else if include_mentions && !links_this && mention_re.is_match(line) {
+                out.push(BacklinkHit {
+                    note: stem.clone(),
+                    line_no: i + 1,
+                    context: line.trim().chars().take(160).collect(),
+                    linked: false,
+                });
+            }
+        }
+    }
+
+    out.sort_by(|a, b| a.note.cmp(&b.note).then(a.line_no.cmp(&b.line_no)));
+    Ok(out)
+}
+
+#[tauri::command]
+async fn backlinks_with_context(name: String, include_mentions: Option<bool>) -> Result<Vec<BacklinkHit>, String> {
+    let mentions = include_mentions.unwrap_or(true);
+    tauri::async_runtime::spawn_blocking(move || backlinks_impl(&name, mentions))
+        .await
+        .map_err(|e| format!("backlinks task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -656,6 +807,76 @@ fn seed_vault_if_empty() -> std::io::Result<()> {
     Ok(())
 }
 
+/* ==================== cognitive engine commands ==================== */
+
+pub struct LabState(pub Mutex<ExperimentalLabConfig>);
+
+#[tauri::command]
+fn get_lab_config(state: tauri::State<'_, LabState>) -> Result<ExperimentalLabConfig, String> {
+    Ok(state.0.lock().map_err(|e| e.to_string())?.clone())
+}
+
+#[tauri::command]
+fn set_lab_config(config: ExperimentalLabConfig, state: tauri::State<'_, LabState>) -> Result<(), String> {
+    let mut guard = state.0.lock().map_err(|e| e.to_string())?;
+    *guard = config;
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_cognitive_dashboard(state: tauri::State<'_, LabState>) -> Result<CognitiveDashboardPayload, String> {
+    let cfg = state.0.lock().map_err(|e| e.to_string())?.clone();
+    tauri::async_runtime::spawn_blocking(move || cognitive_engine::build_dashboard(&cfg))
+        .await
+        .map_err(|e| format!("dashboard task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn activate_node(note_id: String) -> Result<NodeActivationPayload, String> {
+    tauri::async_runtime::spawn_blocking(move || cognitive_engine::activate_node_impl(&note_id, 0.6, 3))
+        .await
+        .map_err(|e| format!("activation task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn submit_recall_diff(note_id: String, attempt: String) -> Result<RecallDiffResult, String> {
+    tauri::async_runtime::spawn_blocking(move || cognitive_engine::submit_recall_diff_impl(&note_id, &attempt))
+        .await
+        .map_err(|e| format!("recall diff task failed: {e}"))?
+}
+
+#[tauri::command]
+fn toggle_pin_position(note_id: String, coords: Option<[f64; 2]>) -> Result<(), String> {
+    cognitive_engine::toggle_pin_position_impl(&note_id, coords)
+}
+
+#[tauri::command]
+fn get_pinned_position(note_id: String) -> Option<[f64; 2]> {
+    cognitive_engine::get_pinned_pos(&note_id)
+}
+
+#[tauri::command]
+fn get_context_anchor(note_id: String) -> Result<ContextAnchor, String> {
+    cognitive_engine::get_context_anchor_impl(&note_id)
+}
+
+#[tauri::command]
+fn record_context_anchor(note_id: String, palette: String, tone_hz: Option<f64>) -> Result<(), String> {
+    cognitive_engine::record_context_anchor_impl(&note_id, &palette, tone_hz)
+}
+
+#[tauri::command]
+fn note_due_for_recall(note_id: String) -> bool {
+    cognitive_engine::is_due_for_recall(&note_id)
+}
+
+#[tauri::command]
+async fn scan_open_loops() -> Result<Vec<OpenLoop>, String> {
+    tauri::async_runtime::spawn_blocking(cognitive_engine::scan_zeigarnik)
+        .await
+        .map_err(|e| format!("scan task failed: {e}"))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -665,6 +886,7 @@ pub fn run() {
             }
             Ok(())
         })
+        .manage(LabState(Mutex::new(ExperimentalLabConfig::default())))
         .invoke_handler(tauri::generate_handler![
             list_notes,
             read_note,
@@ -677,7 +899,21 @@ pub fn run() {
             outgoing_links,
             git_status,
             sync_vault,
-            git_init
+            git_init,
+            get_lab_config,
+            set_lab_config,
+            get_cognitive_dashboard,
+            activate_node,
+            submit_recall_diff,
+            toggle_pin_position,
+            get_pinned_position,
+            get_context_anchor,
+            record_context_anchor,
+            note_due_for_recall,
+            scan_open_loops,
+            related_notes,
+            backlinks_with_context,
+            ranked_search
         ])
         .run(tauri::generate_context!())
         .expect("error while running cuneifox");
